@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="330" viewBox="0 0 600 330" font-family="'gg sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif">
+  <title>Issa Wave Now Playing card (mockup)</title>
+  <rect width="600" height="330" rx="12" fill="#313338"/>
+  <!-- embed -->
+  <rect x="20" y="20" width="560" height="214" rx="6" fill="#2b2d31"/>
+  <rect x="20" y="20" width="4" height="214" rx="2" fill="#FF8C3C"/>
+  <text x="40" y="48" fill="#f2f3f5" font-size="14" font-weight="700">▶ Now playing</text>
+  <text x="40" y="74" fill="#00a8fc" font-size="16" font-weight="600">Artist - Song title (Official Video)</text>
+  <!-- progress -->
+  <rect x="40" y="90" width="360" height="6" rx="3" fill="#4e5058"/>
+  <rect x="40" y="90" width="130" height="6" rx="3" fill="#FF8C3C"/>
+  <circle cx="170" cy="93" r="7" fill="#f2f3f5"/>
+  <text x="412" y="97" fill="#b5bac1" font-size="13">1:23 / 2:58</text>
+  <!-- fields -->
+  <g font-size="12">
+    <text x="40" y="128" fill="#f2f3f5" font-weight="700">Requested by</text>
+    <text x="40" y="146" fill="#c9cdfb">@you</text>
+    <text x="220" y="128" fill="#f2f3f5" font-weight="700">Voice</text>
+    <text x="220" y="146" fill="#dbdee1">🔊 Music</text>
+    <text x="400" y="128" fill="#f2f3f5" font-weight="700">Volume</text>
+    <text x="400" y="146" fill="#dbdee1">30%</text>
+    <text x="40" y="176" fill="#f2f3f5" font-weight="700">Loop</text>
+    <text x="40" y="194" fill="#dbdee1">Off</text>
+    <text x="220" y="176" fill="#f2f3f5" font-weight="700">Autoplay</text>
+    <text x="220" y="194" fill="#dbdee1">🎲 On</text>
+    <text x="400" y="176" fill="#f2f3f5" font-weight="700">In queue</text>
+    <text x="400" y="194" fill="#dbdee1">3</text>
+    <text x="40" y="222" fill="#b5bac1">Up next: Another song</text>
+  </g>
+  <!-- buttons row 1 -->
+  <g font-size="15" text-anchor="middle" fill="#f2f3f5">
+    <rect x="20" y="246" width="56" height="32" rx="4" fill="#4e5058"/><text x="48" y="267">⏯</text>
+    <rect x="84" y="246" width="56" height="32" rx="4" fill="#4e5058"/><text x="112" y="267">⏭</text>
+    <rect x="148" y="246" width="56" height="32" rx="4" fill="#4e5058"/><text x="176" y="267">⏹</text>
+    <rect x="212" y="246" width="56" height="32" rx="4" fill="#4e5058"/><text x="240" y="267">🔁</text>
+    <rect x="276" y="246" width="56" height="32" rx="4" fill="#4e5058"/><text x="304" y="267">🔀</text>
+  </g>
+  <!-- buttons row 2 -->
+  <g font-size="13" text-anchor="middle" fill="#f2f3f5">
+    <rect x="20" y="286" width="56" height="32" rx="4" fill="#4e5058"/><text x="48" y="307">🔉</text>
+    <rect x="84" y="286" width="56" height="32" rx="4" fill="#4e5058"/><text x="112" y="307">🔊</text>
+    <rect x="148" y="286" width="112" height="32" rx="4" fill="#248046"/><text x="204" y="307">🎲 Autoplay</text>
+    <rect x="268" y="286" width="96" height="32" rx="4" fill="#4e5058"/><text x="316" y="307">📜 Queue</text>
+  </g>
+</svg>

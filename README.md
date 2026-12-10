@@ -30,20 +30,7 @@
 
 ## 🃏 The Now Playing card
 
-```
-▶ Now playing
-Artist - Song title (Official Video)
-
-▬▬▬▬▬🔘▬▬▬▬▬▬▬▬▬▬
-1:23 / 2:58
-
-Requested by  @you       Voice  🔊 Music      Volume   30%
-Loop  Off                Autoplay  🎲 On       In queue 3
-Up next  Another song
-
-[⏯] [⏭] [⏹] [🔁] [🔀]
-[🔉] [🔊] [🎲 Autoplay] [📜 Queue]
-```
+<p align="center"><img src="assets/now-playing.svg" width="600" alt="The Now Playing card with progress bar, info fields and control buttons"></p>
 
 ## 🎮 Commands
 
