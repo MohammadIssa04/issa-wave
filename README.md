@@ -32,7 +32,7 @@
 
 ## 🃏 The Now Playing card
 
-<p align="center"><img src="assets/now-playing.svg" width="600" alt="The Now Playing card: cover art, progress bar, info line, up next with its cover, and two rows of control buttons"></p>
+<p align="center"><img src="assets/now-playing-card.svg" width="600" alt="The Now Playing card: cover art, progress bar, info line, up next with its cover, and two rows of control buttons"></p>
 
 Two rows of buttons: previous, play/pause, skip, stop, loop, then shuffle, volume down/up, autoplay and queue.
 
