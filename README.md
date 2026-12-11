@@ -16,27 +16,27 @@
 
 ---
 
-## ✨ Why it's nice
+## Why it's nice
 
 | | |
 |---|---|
-| 🎶 **Play anything** | YouTube links, search words, or whole playlists (up to 50 songs) |
-| 🃏 **Live card** | Big cover art, colour per song, progress bar with time left, requester, volume, loop, listeners and "up next" with its cover. Deletes itself when the song ends |
-| 🎚 **Real crossfade** | The next song starts decoding early and is mixed in under the last seconds of the current one (equal-power fade, 12 s by default, `/fade` changes it) |
-| 💾 **Playlists & stats** | Save the queue as a playlist, load it later, see the most played songs. Survives restarts |
-| 🧹 **Tidy channels** | Replies vanish after a few seconds, nothing piles up |
-| 🎲 **Autoplay** | Keeps playing similar songs until everyone leaves or you stop it |
-| 🔊 **Good sound** | 48 kHz stereo, high-bitrate Opus, loudness-normalised so songs are equally loud |
-| 🔒 **Locked down** | Private app, role-controlled, never reads chat, leaves unknown servers |
-| ⚡ **Fast** | Joins the voice channel while the song downloads; songs are deleted after playback |
+| **Play anything** | YouTube links, search words, or whole playlists (up to 50 songs) |
+| **Live card** | Big cover art, colour per song, progress bar with time left, requester, volume, loop, listeners and "up next" with its cover. Deletes itself when the song ends |
+| **Real crossfade** | The next song starts decoding early and is mixed in under the last seconds of the current one (equal-power fade, 12 s by default, `/fade` changes it) |
+| **Playlists & stats** | Save the queue as a playlist, load it later, see the most played songs. Survives restarts |
+| **Tidy channels** | Replies vanish after a few seconds, nothing piles up |
+| **Autoplay** | Keeps playing similar songs until everyone leaves or you stop it |
+| **Good sound** | 48 kHz stereo, high-bitrate Opus, loudness-normalised so songs are equally loud |
+| **Locked down** | Private app, role-controlled, never reads chat, leaves unknown servers |
+| **Fast** | Joins the voice channel while the song downloads; songs are deleted after playback |
 
-## 🃏 The Now Playing card
+## The Now Playing card
 
 <p align="center"><img src="assets/now-playing-card.svg" width="600" alt="The Now Playing card: cover art, progress bar, info line, up next with its cover, and two rows of control buttons"></p>
 
 Two rows of buttons: previous, play/pause, skip, stop, loop, then shuffle, volume down/up, autoplay and queue.
 
-## 🎮 Commands
+## Commands
 
 | Command | What it does |
 |---|---|
@@ -55,7 +55,7 @@ Two rows of buttons: previous, play/pause, skip, stop, loop, then shuffle, volum
 
 Everything except `/queue` and `/nowplaying` needs the `DJ` role (configurable).
 
-## 🔒 Security by design
+## Security by design
 
 - Never reads chat (no message-content intent). DMs get a polite auto-reply and are **never read or stored**
 - Slash commands work only inside servers (no DMs, no user-install)
@@ -63,11 +63,11 @@ Everything except `/queue` and `/nowplaying` needs the `DJ` role (configurable).
 - Runs in Docker as a non-root user, **read-only filesystem**, all capabilities dropped, memory and process limits
 - The token lives only in `.env`, which is git-ignored
 
-## 👀 Showcase only
+## Showcase only
 
 This is a personal project shared to show what it does and how it is built. It is not open source: you are welcome to look, but not to copy, run or reuse it. See [LICENSE](LICENSE).
 
-## 🧩 How it works
+## How it works
 
 ```mermaid
 flowchart LR
@@ -79,12 +79,12 @@ flowchart LR
   C -->|song ends| D[card deleted + file removed]
 ```
 
-## 📝 Notes
+## Notes
 
 - `davey` is pinned to **0.1.7**: version 0.2.0 breaks voice with discord.py 2.7.x (silent audio).
 - yt-dlp updates itself on every container start because YouTube changes often.
 - Respect YouTube's Terms of Service and the copyright laws of your country. This project is not affiliated with Discord or YouTube.
 
-## 📄 License
+## License
 
 All rights reserved, see [LICENSE](LICENSE).
