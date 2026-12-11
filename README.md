@@ -10,7 +10,7 @@
 </p>
 
 <h1 align="center">🎧 Issa Wave</h1>
-<p align="center"><b>A private Discord music bot with a live Now&nbsp;Playing card, queue, autoplay and zero chat spam.</b></p>
+<p align="center"><b>A private Discord music bot with a live Now&nbsp;Playing card, real crossfade, playlists, autoplay and zero chat spam.</b></p>
 
 <p align="center"><img src="assets/avatar.gif" alt="avatar" width="120"></p>
 
@@ -21,7 +21,9 @@
 | | |
 |---|---|
 | 🎶 **Play anything** | YouTube links, search words, or whole playlists (up to 50 songs) |
-| 🃏 **Live card** | Progress bar, buttons, requester, volume, loop, "up next". Deletes itself when the song ends |
+| 🃏 **Live card** | Big cover art, colour per song, progress bar with time left, requester, volume, loop, listeners and "up next" with its cover. Deletes itself when the song ends |
+| 🎚 **Real crossfade** | The next song starts decoding early and is mixed in under the last seconds of the current one (equal-power fade, 12 s by default, `/fade` changes it) |
+| 💾 **Playlists & stats** | Save the queue as a playlist, load it later, see the most played songs. Survives restarts |
 | 🧹 **Tidy channels** | Replies vanish after a few seconds, nothing piles up |
 | 🎲 **Autoplay** | Keeps playing similar songs until everyone leaves or you stop it |
 | 🔊 **Good sound** | 48 kHz stereo, high-bitrate Opus, loudness-normalised so songs are equally loud |
@@ -30,7 +32,9 @@
 
 ## 🃏 The Now Playing card
 
-<p align="center"><img src="assets/now-playing.svg" width="600" alt="The Now Playing card with progress bar, info fields and control buttons"></p>
+<p align="center"><img src="assets/now-playing.svg" width="600" alt="The Now Playing card: cover art, progress bar, info line, up next with its cover, and two rows of control buttons"></p>
+
+Two rows of buttons: previous, play/pause, skip, stop, loop, then shuffle, volume down/up, autoplay and queue.
 
 ## 🎮 Commands
 
