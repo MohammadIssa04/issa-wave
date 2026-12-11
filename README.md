@@ -44,6 +44,10 @@
 | `/shuffle` `/remove <n>` `/clear` | Manage the queue |
 | `/volume <1-100>` | Default is 30 |
 | `/autoplay [on\|off]` | Endless similar songs |
+| `/previous` | Go back to the previous song |
+| `/fade <seconds>` | Crossfade between songs (0 = off, default 12) |
+| `/top` | Most played songs so far |
+| `/save` `/load` `/list` `/delete` | Save the queue as a playlist and load it again |
 
 Everything except `/queue` and `/nowplaying` needs the `DJ` role (configurable).
 

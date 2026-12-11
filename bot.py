@@ -1,4 +1,4 @@
-import asyncio, os, re, uuid, time, random, shutil, logging
+import threading, queue as pyqueue, asyncio, os, re, uuid, time, random, shutil, logging, json, array, math, urllib.request, urllib.parse
 from typing import Literal, Optional
 import discord
 import discord.opus
@@ -7,14 +7,24 @@ import yt_dlp
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 DJ_ROLE = os.environ.get("DJ_ROLE", "DJ")
-OWNER_NAME = os.environ.get("OWNER_NAME", "the owner")  # shown in the DM auto-reply
 DEFAULT_VOLUME = int(os.environ.get("DEFAULT_VOLUME", "30"))  # percent
 URL_RE = re.compile(r"^https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/", re.I)
-FFMPEG_OPTS = "-vn -af loudnorm=I=-18:TP=-2:LRA=11 -ar 48000 -ac 2"
+FFMPEG_OPTS = "-vn -af silenceremove=start_periods=1:start_duration=0.05:start_threshold=-48dB,loudnorm=I=-18:TP=-2:LRA=11 -ar 48000 -ac 2"
+FADE_IN, FADE_OUT, XFADE_DEFAULT = 2, 3, 12  # seconds: fade in at start, fade out at end, default crossfade overlap (/fade changes it)
 MAX_QUEUE = 100
 MAX_PLAYLIST = 50
 PLAYLIST_RE = re.compile(r"^https?://(www\.|music\.)?youtube\.com/playlist\?.*list=", re.I)
 ORANGE = 0xFF8C3C
+PALETTE = [0xFF5E7E, 0xFF8C3C, 0xFFC93C, 0x3DDC97, 0x3CC8FF, 0x7C6CFF, 0xC864FF, 0xFF64C8]
+EQ = "▁▂▃▄▅▆▇"
+
+
+def song_color(item):
+    return PALETTE[sum(map(ord, item.get("id") or item["title"])) % len(PALETTE)]
+
+
+def equalizer(playing):
+    return " ".join(random.choice(EQ) for _ in range(9)) if playing else " ".join("▁" * 9)
 LOOP_LABEL = {"off": "Off", "track": "🔂 Song", "queue": "🔁 Queue"}
 
 if not discord.opus.is_loaded():
@@ -33,9 +43,9 @@ state = {}
 
 def st(gid):
     return state.setdefault(gid, {
-        "q": [], "now": None, "vol": DEFAULT_VOLUME, "loop": "off", "ch": None, "np": None,
+        "q": [], "now": None, "vol": pl_settings().get(str(gid), {}).get("vol", DEFAULT_VOLUME), "loop": "off", "ch": None, "np": None,
         "task": None, "t0": 0.0, "paused_at": None, "paused_total": 0.0, "skip": False,
-        "gen": 0, "starting": False, "autoplay": False, "last_id": None, "hist": [], "auto_fail": 0, "lock": asyncio.Lock(), "conn": asyncio.Lock(), "idle": None,
+        "gen": 0, "starting": False, "autoplay": False, "last_id": None, "hist": [], "played": [], "noadd": False, "auto_fail": 0, "skipvotes": set(), "xfade": None, "lock": asyncio.Lock(), "conn": asyncio.Lock(), "idle": None,
     })
 
 
@@ -127,9 +137,89 @@ def fetch_playlist(url):
     return info.get("title") or "playlist", items
 
 
+SPOTIFY_RE = re.compile(r"^https?://open\.spotify\.com/(?:intl-[a-z]+/)?(track|album|playlist)/([A-Za-z0-9]+)", re.I)
+
+
+def spotify_fetch(kind, sid):
+    """Public embed page -> (name, [(title, artist), ...]). Only the track titles are used; the audio comes from YouTube."""
+    req = urllib.request.Request(f"https://open.spotify.com/embed/{kind}/{sid}", headers={"User-Agent": "Mozilla/5.0"})
+    html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace")
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    if not m:
+        raise Exception("could not read the Spotify page")
+    ent = json.loads(m.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
+    name = ent.get("name") or ent.get("title") or "Spotify"
+    if kind == "track":
+        return name, [(ent.get("title") or name, (ent.get("artists") or [{"name": ""}])[0]["name"])]
+    tl = ent.get("trackList") or []
+    return name, [(t.get("title", ""), t.get("subtitle", "").replace("\xa0", " ").split(",")[0].strip()) for t in tl if t.get("title")][:MAX_PLAYLIST]
+
+
 def fetch_related(vid):
     info = _flat(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", playlistend=30)
     return [i for i in (entry_to_item(e) for e in (info.get("entries") or [])) if i]
+
+
+LAST_FILE = "/state/last.json"
+
+
+def save_last(gid, vid):
+    if not vid:
+        return
+    try:
+        try:
+            with open(LAST_FILE) as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+        d[str(gid)] = vid
+        with open(LAST_FILE + ".tmp", "w") as f:
+            json.dump(d, f)
+        os.replace(LAST_FILE + ".tmp", LAST_FILE)
+    except Exception as e:
+        print("save_last failed:", str(e)[:100], flush=True)
+
+
+def load_last(gid):
+    try:
+        with open(LAST_FILE) as f:
+            return json.load(f).get(str(gid))
+    except Exception:
+        return None
+
+
+_sugg = {}
+
+
+_JUNK = re.compile(r"\s*[\(\[][^\)\]]*(official|audio|video|lyric|visuali[sz]er|mv|hd|4k|explicit|clean)[^\)\]]*[\)\]]", re.I)
+
+
+def pretty(title, uploader):
+    """'Don Toliver - TORE UP [Official Audio]' + 'Don Toliver' -> 'TORE UP — Don Toliver'."""
+    t = _JUNK.sub("", title)
+    t = re.sub(r"\s*\|.*$", "", t).strip()
+    up = re.sub(r"\s*-\s*Topic$|VEVO$", "", uploader or "", flags=re.I).strip()
+    if up and t.lower().startswith(up.lower() + " - "):
+        t = t[len(up) + 3:].strip()
+    return f"{t} — {up}" if up else t
+
+
+def suggest(q):
+    """Search-as-you-type: top YouTube hits as (label, url). Cached 10 min."""
+    key = q.lower().strip()
+    hit = _sugg.get(key)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    res, seen = [], set()
+    for r in fetch_search(q):
+        lab = pretty(r["title"], r["uploader"])[:100]
+        if r.get("url") and len(r["url"]) <= 100 and lab.lower() not in seen:
+            seen.add(lab.lower())
+            res.append((lab, r["url"]))
+    if len(_sugg) > 300:
+        _sugg.clear()
+    _sugg[key] = (time.time(), res)
+    return res
 
 
 def fetch_search(q):
@@ -146,37 +236,63 @@ def elapsed(s):
     return ref - s["t0"] - s["paused_total"]
 
 
+def _png(w, h):
+    """Fully transparent RGBA PNG, used only to give the lower embed the same width as the cover embed."""
+    import zlib, struct
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + b"\x00" * (w * 4) for _ in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+PAD_PNG = _png(400, 2)
+
+
+def pad_file():
+    import io
+    return discord.File(io.BytesIO(PAD_PNG), filename="pad.png")
+
+
 def build_embed(guild):
+    """Card in two embeds: [title, artist, cover] then [progress, info, up next, next cover]."""
     s = st(guild.id)
     item = s["now"]
     vc = guild.voice_client
     paused = bool(vc and vc.is_paused())
     el = min(elapsed(s), item["dur"]) if item["dur"] else elapsed(s)
-    pos = int(el / item["dur"] * 15) if item["dur"] else 0
-    bar = "▬" * pos + "🔘" + "▬" * (15 - pos)
-    e = discord.Embed(
-        title="⏸ Paused" if paused else "▶ Now playing",
-        description=f"**[{item['title']}]({item['url']})**\n\n{bar}\n`{fmt(el)} / {fmt(item['dur'])}`",
-        color=ORANGE,
+    pos = min(int(el / item["dur"] * 15) if item["dur"] else 0, 15)
+    bar = "▰" * pos + "🔘" + "▱" * (15 - pos)
+    left = f" · -{fmt(item['dur'] - el)}" if item["dur"] else ""
+    who = item["by"].mention if item.get("by") else "🎲 Autoplay"
+    ppl = sum(1 for m in vc.channel.members if not m.bot) if vc and vc.channel else 0
+    col = song_color(item)
+    top = discord.Embed(
+        title="⏸ Paused" if paused else "🎧 Now playing",
+        description=f"## [{item['title'][:90]}]({item['url']})\n"
+                    f"{('by **' + item['uploader'][:40] + '**') if item.get('uploader') else ''}",
+        color=col,
     )
     if item.get("thumb"):
-        e.set_thumbnail(url=item["thumb"])
-    e.add_field(name="Requested by", value=item["by"].mention if item.get("by") else "🎲 Autoplay", inline=True)
-    if vc and vc.channel:
-        e.add_field(name="Voice", value=vc.channel.mention, inline=True)
-    e.add_field(name="Volume", value=f"{s['vol']}%", inline=True)
-    e.add_field(name="Loop", value=LOOP_LABEL[s["loop"]], inline=True)
-    e.add_field(name="Autoplay", value="🎲 On" if s["autoplay"] else "Off", inline=True)
-    e.add_field(name="In queue", value=str(len(s["q"])), inline=True)
-    nxt = s["q"][0]["title"] if s["q"] else "—"
-    e.add_field(name="Up next", value=(nxt[:40] + "…") if len(nxt) > 40 else nxt, inline=True)
-    e.set_footer(text="Issa Wave")
-    return e
+        top.set_image(url=item["thumb"])
+    info = f"👤 {who} · 🔊 {s['vol']}% · {LOOP_LABEL[s['loop']]} · 🎲 {'On' if s['autoplay'] else 'Off'} · 👥 {ppl}"
+    bottom = discord.Embed(color=col, description=f"{bar}\n`{fmt(el)} / {fmt(item['dur'])}{left}`\n\n{info}")
+    if s["q"]:
+        n = s["q"][0]
+        bottom.description += f"\n\n⏭ **Up next:** {n['title'][:45]}"
+        if n.get("thumb"):
+            bottom.set_image(url=n["thumb"])
+    else:
+        bottom.description += "\n\n⏭ **Up next:** nothing queued"
+        bottom.set_image(url="attachment://pad.png")  # invisible 400 px strip: same width as the cover embed
+    return [top, bottom]
 
 
 def queue_embed(guild):
     s = st(guild.id)
-    e = discord.Embed(title="📜 Queue", color=ORANGE)
+    e = discord.Embed(title="📜 Queue", color=song_color(st(guild.id)["now"]) if st(guild.id)["now"] else ORANGE)
+    if st(guild.id)["now"] and st(guild.id)["now"].get("thumb"):
+        e.set_thumbnail(url=st(guild.id)["now"]["thumb"])
     lines = []
     if s["now"]:
         lines.append(f"**Now:** [{s['now']['title']}]({s['now']['url']}) `{fmt(s['now']['dur'])}`")
@@ -191,13 +307,75 @@ def queue_embed(guild):
     return e
 
 
+def xfade_secs(gid):
+    v = st(gid)["xfade"]
+    if v is None:
+        v = pl_settings().get(str(gid), {}).get("xfade", XFADE_DEFAULT)
+        st(gid)["xfade"] = v
+    return v
+
+
+def pl_settings():
+    try:
+        with open(STATE_DIR + "/settings.json") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def remember(s, item):
+    if not item or not item.get("url"):
+        return
+    s["played"] = (s["played"] + [{"id": item.get("id"), "title": item["title"], "path": None, "url": item["url"],
+                                   "thumb": item.get("thumb"), "dur": item.get("dur", 0), "uploader": item.get("uploader", ""),
+                                   "by": item.get("by")}])[-20:]
+
+
+def go_back(inter):
+    s = st(inter.guild.id)
+    vc = inter.guild.voice_client
+    if not vc or not s["now"]:
+        return "Nothing is playing."
+    if not s["played"]:
+        return "There is no previous song yet."
+    s["q"].insert(0, s["played"].pop())
+    s["noadd"] = True
+    s["skip"] = True
+    vc.stop()
+    return None
+
+
+def humans_in(vc):
+    return [m for m in vc.channel.members if not m.bot] if vc and vc.channel else []
+
+
+def skip_decision(inter):
+    """DJ or a lone listener skips at once; otherwise a majority of the people in the voice channel must vote."""
+    vc = inter.guild.voice_client
+    if not vc or not (vc.is_playing() or vc.is_paused()):
+        return False, "Nothing is playing."
+    u = inter.user
+    if not u.voice or u.voice.channel != vc.channel:
+        return False, "Join my voice channel to skip."
+    s = st(inter.guild.id)
+    hs = humans_in(vc)
+    if is_dj(u) or len(hs) <= 1:
+        return True, "⏭ Skipped."
+    s["skipvotes"].add(u.id)
+    s["skipvotes"] &= {m.id for m in hs}
+    need = len(hs) // 2 + 1
+    if len(s["skipvotes"]) >= need:
+        return True, f"⏭ Skipped by vote ({len(s['skipvotes'])}/{need})."
+    return False, f"🗳 Skip vote {len(s['skipvotes'])}/{need}. Others in the channel can press ⏭ or use /skip."
+
+
 class PlayerView(discord.ui.View):
     def __init__(self, gid):
         super().__init__(timeout=None)
         self.gid = gid
 
     async def interaction_check(self, inter: discord.Interaction):
-        if inter.data.get("custom_id") == "q_btn" or is_dj(inter.user):
+        if inter.data.get("custom_id") in ("q_btn", "skip_btn") or is_dj(inter.user):
             return True
         await inter.response.send_message(f"You need the **{DJ_ROLE}** role to use the buttons.", ephemeral=True, delete_after=10)
         return False
@@ -208,7 +386,15 @@ class PlayerView(discord.ui.View):
         self.loop_btn.style = discord.ButtonStyle.success if s["loop"] != "off" else discord.ButtonStyle.secondary
         self.auto_btn.style = discord.ButtonStyle.success if s["autoplay"] else discord.ButtonStyle.secondary
         if s["now"]:
-            await inter.response.edit_message(embed=build_embed(g), view=self)
+            await inter.response.edit_message(embeds=build_embed(g), view=self)
+        else:
+            await inter.response.defer()
+
+    @discord.ui.button(emoji="⏮️", style=discord.ButtonStyle.secondary, row=0, custom_id="back_btn")
+    async def back_btn(self, inter, button):
+        msg = go_back(inter)
+        if msg:
+            await inter.response.send_message(msg, ephemeral=True, delete_after=6)
         else:
             await inter.response.defer()
 
@@ -227,11 +413,13 @@ class PlayerView(discord.ui.View):
 
     @discord.ui.button(emoji="⏭️", style=discord.ButtonStyle.secondary, row=0, custom_id="skip_btn")
     async def skip_btn(self, inter, button):
-        vc = inter.guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()):
+        ok, msg = skip_decision(inter)
+        if ok:
             st(inter.guild.id)["skip"] = True
-            vc.stop()
-        await inter.response.defer()
+            inter.guild.voice_client.stop()
+            await inter.response.defer()
+        else:
+            await inter.response.send_message(msg, ephemeral=True, delete_after=8)
 
     @discord.ui.button(emoji="⏹️", style=discord.ButtonStyle.danger, row=0, custom_id="stop_btn")
     async def stop_btn(self, inter, button):
@@ -244,7 +432,7 @@ class PlayerView(discord.ui.View):
         s["loop"] = {"off": "track", "track": "queue", "queue": "off"}[s["loop"]]
         await self.refresh(inter)
 
-    @discord.ui.button(emoji="🔀", style=discord.ButtonStyle.secondary, row=0, custom_id="shuf_btn")
+    @discord.ui.button(emoji="🔀", style=discord.ButtonStyle.secondary, row=1, custom_id="shuf_btn")
     async def shuf_btn(self, inter, button):
         random.shuffle(st(inter.guild.id)["q"])
         await self.refresh(inter)
@@ -264,6 +452,7 @@ class PlayerView(discord.ui.View):
         s = st(inter.guild.id)
         s["autoplay"] = not s["autoplay"]
         s["auto_fail"] = 0
+        kick_autoplay(inter.guild)
         self.auto_btn.style = discord.ButtonStyle.success if s["autoplay"] else discord.ButtonStyle.secondary
         await self.refresh(inter)
 
@@ -275,6 +464,14 @@ class PlayerView(discord.ui.View):
 def set_volume(guild, pct):
     s = st(guild.id)
     s["vol"] = max(1, min(100, pct))
+    try:  # remember the volume per server, also after a restart
+        d = pl_settings()
+        d.setdefault(str(guild.id), {})["vol"] = s["vol"]
+        with open(STATE_DIR + "/settings.json.tmp", "w") as f:
+            json.dump(d, f)
+        os.replace(STATE_DIR + "/settings.json.tmp", STATE_DIR + "/settings.json")
+    except Exception as e:
+        print("volume save failed:", str(e)[:100], flush=True)
     vc = guild.voice_client
     if vc and vc.source and hasattr(vc.source, "volume"):
         vc.source.volume = s["vol"] / 100
@@ -283,8 +480,9 @@ def set_volume(guild, pct):
 async def updater(guild, msg):
     while True:
         await asyncio.sleep(10)
+        write_state()
         try:
-            await msg.edit(embed=build_embed(guild))
+            await msg.edit(embeds=build_embed(guild))
         except discord.NotFound:
             return
         except Exception:
@@ -303,17 +501,230 @@ async def drop_card(s):
             pass
 
 
+
+# ---------- crossfade audio source ----------
+
+def _scale(a, g):
+    arr = array.array("h")
+    arr.frombytes(a)
+    return array.array("h", [int(x * g) for x in arr]).tobytes()
+
+
+def _mix(a, b, t):
+    go, gi = math.cos(t * math.pi / 2), math.sin(t * math.pi / 2)  # equal-power crossfade
+    A = array.array("h"); A.frombytes(a)
+    B = array.array("h"); B.frombytes(b)
+    return array.array("h", [max(-32768, min(32767, int(x * go + y * gi))) for x, y in zip(A, B)]).tobytes()
+
+
+def _pcm(item):
+    return discord.FFmpegPCMAudio(item["path"], options=FFMPEG_OPTS)
+
+
+class PreSource:
+    """Starts decoding the next song in a background thread a few seconds early, so the crossfade never waits on ffmpeg start-up."""
+
+    def __init__(self, item):
+        self.item = item
+        self.q = pyqueue.Queue(maxsize=300)  # 6 s of 20 ms frames
+        self.src = _pcm(item)
+        self.dead = False
+        self.done = False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while not self.dead:
+            try:
+                d = self.src.read()
+            except Exception:
+                d = b""
+            while not self.dead:
+                try:
+                    self.q.put(d, timeout=0.5)
+                    break
+                except pyqueue.Full:
+                    pass
+            if not d:
+                return
+
+    def read(self):
+        if self.done:
+            return b""
+        d = self.q.get()
+        if not d:
+            self.done = True
+        return d
+
+    def cleanup(self):
+        self.dead = True
+        try:
+            while True:
+                self.q.get_nowait()
+        except pyqueue.Empty:
+            pass
+        try:
+            self.src.cleanup()
+        except Exception:
+            pass
+
+
+class XSource(discord.AudioSource):
+    """Plays one song, fades it in/out, and overlaps the next queued song over the last seconds (crossfade)."""
+
+    def __init__(self, item, peek, on_mix, xf):
+        self.xf = xf                # callable: crossfade seconds right now
+        self.item = item            # the song that counts as 'now' (switches when the overlap starts)
+        self.cur = _pcm(item)
+        self.cur_dur = item.get("dur") or 0
+        self.n = 0                  # 20 ms frames read of cur
+        self.nxt = None
+        self.pre = None
+        self.pre_failed = False
+        self.nx_dur = 0
+        self.mi = 0
+        self.mt = 1
+        self.fresh = True           # first song: fade in
+        self.peek, self.on_mix = peek, on_mix
+
+    def _promote(self):
+        try:
+            self.cur.cleanup()
+        except Exception:
+            pass
+        self.cur, self.nxt = self.nxt, None
+        self.cur_dur, self.n, self.fresh = self.nx_dur, self.mi, False
+
+    def read(self):
+        a = self.cur.read()
+        self.n += 1
+        remain = (self.cur_dur - self.n * 0.02) if self.cur_dur >= 30 else None
+        xf = self.xf()
+        if self.nxt is None and self.pre is None and not self.pre_failed and remain is not None and xf > 0 and remain <= xf + 4:
+            try:
+                nx = self.peek()
+                if nx and (nx.get("dur") or 0) >= 30 and nx is not self.item:
+                    self.pre = PreSource(nx)
+            except Exception as e:
+                print("pre-buffer failed:", str(e)[:100], flush=True)
+                self.pre, self.pre_failed = None, True
+        if self.nxt is None and remain is not None and xf > 0 and remain <= xf:
+            try:
+                nx = self.peek()
+            except Exception:
+                nx = None
+            if not nx and not getattr(self, "_warned", False):
+                self._warned = True
+                print("[crossfade] next song not ready, no overlap", flush=True)
+            if nx and (nx.get("dur") or 0) >= 30 and nx is not self.item:
+                try:
+                    if self.pre and self.pre.item is nx:
+                        self.nxt, self.pre = self.pre, None
+                    else:
+                        if self.pre:
+                            self.pre.cleanup()
+                            self.pre = None
+                        self.nxt = _pcm(nx)
+                    self.nx_dur = nx.get("dur") or 0
+                    self.mi, self.mt = 0, max(1, int(remain * 50))
+                    self.item = nx
+                    self.on_mix(nx)
+                    print(f"[crossfade] {xf}s into: {str(nx.get('title'))[:60]}", flush=True)
+                except Exception as e:
+                    print("crossfade start failed:", str(e)[:100], flush=True)
+                    self.nxt = None
+        if self.nxt is not None:
+            b = self.nxt.read()
+            if not a:
+                if not b:
+                    return b""
+                self.mi += 1  # the old song ended early: finish the fade-in instead of jumping to full volume
+                out = _scale(b, math.sin(min(1.0, self.mi / self.mt) * math.pi / 2))
+                if self.mi >= self.mt:
+                    self._promote()
+                return out
+            self.mi += 1
+            out = _mix(a, b, min(1.0, self.mi / self.mt)) if b else a
+            if self.mi >= self.mt:
+                self._promote()
+            return out
+        if not a:
+            return b""
+        g = 1.0
+        if self.fresh and self.n <= FADE_IN * 50:
+            g = self.n / (FADE_IN * 50)
+        if remain is not None and remain <= FADE_OUT:
+            g = min(g, max(0.0, remain / FADE_OUT))
+        return _scale(a, g) if g < 1.0 else a
+
+    def cleanup(self):
+        for p in (self.cur, self.nxt, self.pre):
+            try:
+                if p:
+                    p.cleanup()
+            except Exception:
+                pass
+
+
 # ---------- playback ----------
 
 IDLE_STATUS = "✨ Play anything · /play"
 
+# ---------- state for the Homepage widget (read-only info, no user data) ----------
+STATE_DIR = "/state"
+
+
+def write_state():
+    try:
+        now = None
+        q = []
+        listeners = 0
+        auto = False
+        for g in bot.guilds:
+            s = st(g.id)
+            if g.voice_client:
+                listeners = max(listeners, sum(1 for m in g.voice_client.channel.members if not m.bot))
+            if g.voice_client and s["now"]:
+                it = s["now"]
+                paused = s["paused_at"] is not None
+                pos = ((s["paused_at"] if paused else time.monotonic()) - s["t0"] - s["paused_total"])
+                now = {"title": it["title"], "artist": it.get("uploader", ""), "thumb": it.get("thumb"), "dur": it.get("dur", 0),
+                       "pos": int(max(0, pos)), "paused": paused, "auto": bool(it.get("auto")), "loop": s["loop"], "vol": s["vol"]}
+                q = [x["title"] for x in s["q"][:5]] + ([f"+{len(s['q']) - 5} more"] if len(s["q"]) > 5 else [])
+                auto = s["autoplay"]
+        tmp = STATE_DIR + "/state.json.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"ts": int(time.time()), "online": True, "now": now, "queue": q, "listeners": listeners, "autoplay": auto}, f)
+        os.replace(tmp, STATE_DIR + "/state.json")
+    except Exception as e:
+        print("state write failed:", str(e)[:100], flush=True)
+
+
+def log_play(item):
+    try:
+        with open(STATE_DIR + "/plays.jsonl", "a") as f:
+            f.write(json.dumps({"t": int(time.time()), "title": item["title"][:120], "artist": (item.get("uploader") or "")[:80], "auto": bool(item.get("auto"))}) + "\n")
+    except Exception as e:
+        print("play log failed:", str(e)[:100], flush=True)
+
+
+
+def short_title(t, n=22):
+    """Member-list line is narrow: drop (feat…)/[Official Video] parts and cut to n chars."""
+    t = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", t).strip(" -–|")
+    t = re.sub(r"\s+(feat\.?|ft\.?|featuring)\s.*$", "", t, flags=re.I).strip()
+    t = t or "music"
+    if len(t) > n and " - " in t:  # too long with artist: keep just the song name
+        t = t.split(" - ", 1)[1].strip() or t
+    return t if len(t) <= n else t[:n - 1].rstrip() + "…"
+
 
 async def update_presence():
     """Status line under the bot's name: current song while playing, otherwise a hint."""
+    write_state()
     titles = [st(g.id)["now"]["title"] for g in bot.guilds if g.voice_client and st(g.id)["now"]]
     try:
         if titles:
-            act = discord.Activity(type=discord.ActivityType.listening, name=titles[0][:100])
+            act = discord.Activity(type=discord.ActivityType.listening, name="🎧 " + short_title(titles[0], 19))
         else:
             act = discord.CustomActivity(name=IDLE_STATUS)
         await bot.change_presence(activity=act)
@@ -373,6 +784,27 @@ async def prefetch(item, gen):
         print("prefetch failed:", str(e)[:120], flush=True)
 
 
+async def preview_next(guild, item, gen):
+    """With autoplay on and an empty queue, pick the next song right away so 'Up next' shows it and it is ready in time."""
+    s = st(guild.id)
+    try:
+        if not (s["autoplay"] and not s["q"] and s["now"] is item and gen == s["gen"]):
+            return
+        nxt = await autoplay_pick(guild)
+        if nxt and s["autoplay"] and not s["q"] and s["now"] is item and gen == s["gen"]:
+            s["q"].append(nxt)
+            await prefetch(nxt, gen)
+    except Exception as e:
+        print("preview failed:", str(e)[:120], flush=True)
+
+
+def kick_autoplay(guild):
+    """Autoplay was just switched on while a song is playing: line up the next song right away."""
+    s = st(guild.id)
+    if s["autoplay"] and s["now"] and not s["q"]:
+        asyncio.create_task(preview_next(guild, s["now"], s["gen"]))
+
+
 async def play_next(guild):
     s = st(guild.id)
     if s["starting"]:
@@ -421,27 +853,46 @@ async def play_next(guild):
             item["gen"] = gen
             s["auto_fail"] = 0
             s["last_id"] = item.get("id") or s["last_id"]
+            save_last(guild.id, item.get("id"))
             if item.get("id"):
                 s["hist"] = (s["hist"] + [item["id"]])[-100:]
             s["now"] = item
+            s["skipvotes"].clear()
+            log_play(item)
             s["t0"] = time.monotonic()
             s["paused_at"] = None
             s["paused_total"] = 0.0
 
-            def after(err, item=item):
+            def peek():
+                if s["loop"] == "track" or s["skip"] or gen != s["gen"]:
+                    return None
+                q = s["q"]
+                if q and q[0].get("path") and os.path.exists(q[0]["path"]):
+                    return q[0]
+                return None
+
+            def on_mix(nx):
+                nx["gen"] = gen
+                asyncio.run_coroutine_threadsafe(handoff(guild, nx), bot.loop)
+
+            xsrc = {}
+
+            def after(err):
                 if err:
                     print("playback error:", err, flush=True)
-                asyncio.run_coroutine_threadsafe(on_end(guild, item), bot.loop)
+                asyncio.run_coroutine_threadsafe(on_end(guild, xsrc["x"].item), bot.loop)
 
             vc = guild.voice_client
-            src = discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(item["path"], options=FFMPEG_OPTS), volume=s["vol"] / 100)
+            xsrc["x"] = XSource(item, peek, on_mix, lambda: xfade_secs(guild.id))
+            src = discord.PCMVolumeTransformer(xsrc["x"], volume=s["vol"] / 100)
             bitrate = max(64, min(int(vc.channel.bitrate / 1000), 384))
             vc.play(src, after=after, application="audio", bitrate=bitrate, signal_type="music",
-                    fec=True, expected_packet_loss=0.05, bandwidth="full")
+                    fec=False, expected_packet_loss=0.01, bandwidth="full")
+            print(f"[audio] opus {bitrate} kbps (voice channel limit {int(vc.channel.bitrate / 1000)} kbps)", flush=True)
             await drop_card(s)
             if s["ch"]:
                 try:
-                    s["np"] = await s["ch"].send(embed=build_embed(guild), view=PlayerView(guild.id))
+                    s["np"] = await s["ch"].send(embeds=build_embed(guild), files=[pad_file()], view=PlayerView(guild.id))
                     s["task"] = asyncio.create_task(updater(guild, s["np"]))
                 except Exception as e:
                     print("could not post card:", e, flush=True)
@@ -449,9 +900,53 @@ async def play_next(guild):
             # warm up the next song while this one plays
             if s["q"] and not s["q"][0]["path"]:
                 asyncio.create_task(prefetch(s["q"][0], gen))
+            elif not s["q"] and s["autoplay"]:
+                asyncio.create_task(preview_next(guild, item, gen))
             return
     finally:
         s["starting"] = False
+
+
+async def handoff(guild, item):
+    """The crossfade into `item` has started: it is now the current song."""
+    s = st(guild.id)
+    if item.get("gen") != s["gen"]:
+        return
+    if s["q"] and s["q"][0] is item:
+        s["q"].pop(0)
+    elif item in s["q"]:
+        s["q"].remove(item)
+    old = s["now"]
+    if old and old is not item:
+        remember(s, old)
+        if s["loop"] == "queue":
+            s["q"].append(old)
+        else:
+            rm(old["path"])
+    s["auto_fail"] = 0
+    s["last_id"] = item.get("id") or s["last_id"]
+    save_last(guild.id, item.get("id"))
+    if item.get("id"):
+        s["hist"] = (s["hist"] + [item["id"]])[-100:]
+    s["now"] = item
+    s["skipvotes"].clear()
+    log_play(item)
+    s["t0"] = time.monotonic()
+    s["paused_at"] = None
+    s["paused_total"] = 0.0
+    gen = s["gen"]
+    await drop_card(s)
+    if s["ch"]:
+        try:
+            s["np"] = await s["ch"].send(embeds=build_embed(guild), files=[pad_file()], view=PlayerView(guild.id))
+            s["task"] = asyncio.create_task(updater(guild, s["np"]))
+        except Exception as e:
+            print("could not post card:", e, flush=True)
+    await update_presence()
+    if s["q"] and not s["q"][0]["path"]:
+        asyncio.create_task(prefetch(s["q"][0], gen))
+    elif not s["q"] and s["autoplay"]:
+        asyncio.create_task(preview_next(guild, item, gen))
 
 
 async def on_end(guild, item):
@@ -460,6 +955,10 @@ async def on_end(guild, item):
         rm(item["path"])
         return
     await drop_card(s)
+    if s["noadd"]:
+        s["noadd"] = False
+    else:
+        remember(s, item)
     skipped, s["skip"] = s["skip"], False
     if s["loop"] == "track" and not skipped:
         s["q"].insert(0, item)
@@ -518,7 +1017,7 @@ async def get_vc(inter):
     async with s["conn"]:
         vc = inter.guild.voice_client
         if not vc:
-            vc = await inter.user.voice.channel.connect()
+            vc = await inter.user.voice.channel.connect(self_deaf=True)
         elif vc.channel != inter.user.voice.channel:
             await vc.move_to(inter.user.voice.channel)
         return vc
@@ -545,7 +1044,24 @@ async def enqueue(inter: discord.Interaction, link: str):
             pass
         return await fsend(inter, text, secs=15)
 
-    if PLAYLIST_RE.match(link):
+    spm = SPOTIFY_RE.match(link)
+    sp_items = None
+    if spm:
+        try:
+            sname, tracks = await loop.run_in_executor(None, spotify_fetch, spm.group(1).lower(), spm.group(2))
+        except Exception as e:
+            return await fail(f"Could not read that Spotify link: {str(e)[:150]}")
+        if not tracks:
+            return await fail("That Spotify link has no songs.")
+        if spm.group(1).lower() == "track":
+            link = f"{tracks[0][1]} - {tracks[0][0]}".strip(" -")
+        else:
+            sp_items = [{"id": None, "title": (f"{a} - {t}" if a else t), "path": None, "url": "ytsearch1:" + (f"{a} - {t}" if a else t),
+                         "thumb": None, "dur": 0, "uploader": a} for t, a in tracks]
+    if sp_items:
+        items = sp_items[: MAX_QUEUE - len(s["q"])]
+        msg = f"🟢 Added **{len(items)}** songs from Spotify **{sname[:80]}** (played from YouTube)"
+    elif PLAYLIST_RE.match(link):
         try:
             name, items = await loop.run_in_executor(None, fetch_playlist, link)
         except Exception as e:
@@ -584,8 +1100,20 @@ async def enqueue(inter: discord.Interaction, link: str):
         print(f"[timing] command to playing: {time.monotonic() - s['t_cmd']:.1f}s", flush=True)
 
 
+async def song_autocomplete(inter: discord.Interaction, current: str):
+    q = (current or "").strip()
+    if len(q) < 2 or q.startswith(("http://", "https://")):
+        return []
+    try:
+        res = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, suggest, q), 2.4)
+    except Exception:
+        return []
+    return [app_commands.Choice(name=n, value=u) for n, u in res]
+
+
 @tree.command(name="play", description="Play a YouTube link, a playlist link, or search words")
 @app_commands.describe(link="YouTube link, playlist link (youtube.com/playlist?list=...) or search words")
+@app_commands.autocomplete(link=song_autocomplete)
 @dj_only()
 async def play(inter: discord.Interaction, link: str):
     if not inter.user.voice or not inter.user.voice.channel:
@@ -643,6 +1171,7 @@ class SearchView(discord.ui.View):
 
 @tree.command(name="search", description="Search YouTube and pick one of 5 results")
 @app_commands.describe(query="What to search for")
+@app_commands.autocomplete(query=song_autocomplete)
 @dj_only()
 async def search(inter: discord.Interaction, query: str):
     if not inter.user.voice or not inter.user.voice.channel:
@@ -662,16 +1191,63 @@ async def search(inter: discord.Interaction, query: str):
     view.message = await inter.followup.send(embed=e, view=view, wait=True)
 
 
-@tree.command(name="skip", description="Skip the current song")
+@tree.command(name="previous", description="Go back to the previous song")
 @dj_only()
+async def previous(inter: discord.Interaction):
+    msg = go_back(inter)
+    if msg:
+        return await inter.response.send_message(msg, ephemeral=True, delete_after=8)
+    await inter.response.send_message("⏮ Going back.", delete_after=5)
+
+
+@tree.command(name="skip", description="Skip the current song (with several listeners, a majority must vote)")
 async def skip(inter: discord.Interaction):
-    vc = inter.guild.voice_client
-    if vc and (vc.is_playing() or vc.is_paused()):
+    ok, msg = skip_decision(inter)
+    if ok:
         st(inter.guild.id)["skip"] = True
-        vc.stop()
-        await inter.response.send_message("⏭ Skipped.", delete_after=5)
+        inter.guild.voice_client.stop()
+        await inter.response.send_message(msg, delete_after=5)
     else:
-        await inter.response.send_message("Nothing is playing.", ephemeral=True, delete_after=10)
+        await inter.response.send_message(msg, ephemeral=not msg.startswith("🗳"), delete_after=10)
+
+
+@tree.command(name="top", description="Most played songs so far")
+async def top(inter: discord.Interaction):
+    from collections import Counter
+    c = Counter()
+    try:
+        with open(STATE_DIR + "/plays.jsonl") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    c[(d["title"], d.get("artist", ""))] += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if not c:
+        return await inter.response.send_message("Nothing played yet.", ephemeral=True, delete_after=8)
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"{medals[i] if i < 3 else f'`{i + 1}.`'} **{t[:60]}** · {n}×" for i, ((t, a), n) in enumerate(c.most_common(10))]
+    e = discord.Embed(title="🏆 Top played", description="\n".join(lines), color=ORANGE)
+    e.set_footer(text=f"Issa Wave · {sum(c.values())} plays in total")
+    await inter.response.send_message(embed=e, delete_after=60)
+
+
+@tree.command(name="fade", description="Set the crossfade between songs in seconds (0 = off, default 12)")
+@app_commands.describe(seconds="0-20 seconds")
+@dj_only()
+async def fade(inter: discord.Interaction, seconds: app_commands.Range[int, 0, 20]):
+    st(inter.guild.id)["xfade"] = seconds
+    d = pl_settings()
+    d.setdefault(str(inter.guild_id), {})["xfade"] = seconds
+    try:
+        with open(STATE_DIR + "/settings.json.tmp", "w") as f:
+            json.dump(d, f)
+        os.replace(STATE_DIR + "/settings.json.tmp", STATE_DIR + "/settings.json")
+    except Exception as e:
+        print("settings save failed:", str(e)[:100], flush=True)
+    await inter.response.send_message(f"🎚 Crossfade is now **{seconds} s**." if seconds else "🎚 Crossfade **off** (songs only fade out/in).", delete_after=8)
 
 
 @tree.command(name="pause", description="Pause or resume")
@@ -715,7 +1291,7 @@ async def queue(inter: discord.Interaction):
 @tree.command(name="nowplaying", description="Show the current song")
 async def nowplaying(inter: discord.Interaction):
     if st(inter.guild.id)["now"] and inter.guild.voice_client:
-        await inter.response.send_message(embed=build_embed(inter.guild), ephemeral=True)
+        await inter.response.send_message(embeds=build_embed(inter.guild), files=[pad_file()], ephemeral=True)
     else:
         await inter.response.send_message("Nothing is playing.", ephemeral=True, delete_after=10)
 
@@ -728,22 +1304,43 @@ async def loop(inter: discord.Interaction, mode: Literal["off", "song", "queue"]
     await inter.response.send_message(f"🔁 Loop: **{mode}**", delete_after=5)
 
 
-@tree.command(name="autoplay", description="Keep playing similar songs until everyone leaves or you stop it")
+@tree.command(name="autoplay", description="Endless music in the style of the last song. Just run it, no song needed")
 @app_commands.describe(mode="on or off (leave empty to toggle)")
 @dj_only()
 async def autoplay(inter: discord.Interaction, mode: Optional[Literal["on", "off"]] = None):
     s = st(inter.guild.id)
     new = (not s["autoplay"]) if mode is None else (mode == "on")
-    if new and not s["last_id"]:
-        return await inter.response.send_message("Play a song first, then I can find similar ones.", ephemeral=True, delete_after=10)
-    s["autoplay"] = new
+    if not new:
+        s["autoplay"] = False
+        return await inter.response.send_message("🎲 Autoplay **off**.", delete_after=8)
+    if not s["last_id"]:
+        s["last_id"] = load_last(inter.guild.id)  # remembered from last time, even after a restart
+    if not s["last_id"]:
+        return await inter.response.send_message("I don't know your style yet. Play one song first, then `/autoplay` keeps it going.", ephemeral=True, delete_after=12)
+    vc = inter.guild.voice_client
+    idle = not (vc and (vc.is_playing() or vc.is_paused())) and not s["q"]
+    if idle and not (inter.user.voice and inter.user.voice.channel):
+        return await inter.response.send_message("Join a voice channel first.", ephemeral=True, delete_after=10)
+    s["autoplay"] = True
     s["auto_fail"] = 0
-    if new:
-        text = "🎲 Autoplay **on**. I'll keep playing similar songs until everyone leaves, or until you use `/autoplay off` or `/stop`."
-    else:
-        text = "🎲 Autoplay **off**."
-    await inter.response.send_message(text, delete_after=12)
-
+    e = discord.Embed(title="🎲 Autoplay on", color=ORANGE,
+                      description="Endless mix in the same style as your last song.\nStops with `/autoplay off`, `/stop`, or when everyone leaves.")
+    if not idle:
+        kick_autoplay(inter.guild)  # pick the next song now so Up next and /queue show it at once
+        return await inter.response.send_message(embed=e, delete_after=12)
+    await inter.response.defer()
+    s["ch"] = inter.channel
+    try:
+        await get_vc(inter)
+    except Exception as ex:
+        s["autoplay"] = False
+        return await fsend(inter, f"Could not join the voice channel: {str(ex)[:150]}", secs=15)
+    s["t_cmd"] = time.monotonic()
+    try:
+        asyncio.create_task((await inter.followup.send(embed=e, wait=True)).delete(delay=12))
+    except Exception:
+        pass
+    await play_next(inter.guild)
 
 @tree.command(name="shuffle", description="Shuffle the queue")
 @dj_only()
@@ -772,6 +1369,99 @@ async def clear(inter: discord.Interaction):
         rm(it["path"])
     s["q"].clear()
     await inter.response.send_message("🧹 Queue cleared.", delete_after=5)
+
+
+
+# ---------- saved playlists (per server, stored in /state/playlists.json) ----------
+PL_FILE = STATE_DIR + "/playlists.json"
+pl_group = app_commands.Group(name="playlist", description="Save and load queues")
+
+
+def pl_load():
+    try:
+        with open(PL_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def pl_save(d):
+    tmp = PL_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, PL_FILE)
+
+
+async def pl_names(inter: discord.Interaction, current: str):
+    names = list(pl_load().get(str(inter.guild_id), {}))
+    return [app_commands.Choice(name=n, value=n) for n in names if current.lower() in n.lower()][:25]
+
+
+@pl_group.command(name="save", description="Save the current song and the queue as a playlist")
+@app_commands.describe(name="Name of the playlist")
+@dj_only()
+async def pl_save_cmd(inter: discord.Interaction, name: app_commands.Range[str, 1, 40]):
+    s = st(inter.guild.id)
+    songs = [x for x in ([s["now"]] if s["now"] else []) + s["q"] if x.get("url")]
+    if not songs:
+        return await inter.response.send_message("Nothing to save: play something first.", ephemeral=True, delete_after=10)
+    d = pl_load()
+    g = d.setdefault(str(inter.guild_id), {})
+    if name not in g and len(g) >= 20:
+        return await inter.response.send_message("Too many saved playlists (max 20). Delete one first.", ephemeral=True, delete_after=10)
+    g[name] = [{"id": x.get("id"), "title": x["title"][:150], "url": x["url"], "uploader": (x.get("uploader") or "")[:80],
+                "dur": x.get("dur") or 0, "thumb": x.get("thumb")} for x in songs[:100]]
+    pl_save(d)
+    await inter.response.send_message(f"💾 Saved **{name}** ({len(g[name])} songs).", delete_after=8)
+
+
+@pl_group.command(name="load", description="Add a saved playlist to the queue")
+@app_commands.describe(name="Name of the playlist")
+@app_commands.autocomplete(name=pl_names)
+@dj_only()
+async def pl_load_cmd(inter: discord.Interaction, name: str):
+    songs = pl_load().get(str(inter.guild_id), {}).get(name)
+    if not songs:
+        return await inter.response.send_message("No playlist with that name. Use /playlist list.", ephemeral=True, delete_after=10)
+    if not inter.user.voice or not inter.user.voice.channel:
+        return await inter.response.send_message("Join a voice channel first.", ephemeral=True, delete_after=10)
+    await inter.response.defer()
+    s = st(inter.guild.id)
+    s["ch"] = inter.channel
+    items = [dict(x, path=None, by=inter.user) for x in songs][: MAX_QUEUE - len(s["q"])]
+    if not items:
+        return await fsend(inter, "The queue is full.", secs=10)
+    try:
+        vc = await get_vc(inter)
+    except Exception as e:
+        return await fsend(inter, f"Could not join the voice channel: {str(e)[:150]}", secs=15)
+    async with s["lock"]:
+        s["q"].extend(items)
+        await fsend(inter, f"📃 Added **{len(items)}** songs from **{name}**", secs=8)
+        await play_next(inter.guild)
+
+
+@pl_group.command(name="list", description="Show the saved playlists")
+async def pl_list_cmd(inter: discord.Interaction):
+    g = pl_load().get(str(inter.guild_id), {})
+    text = "\n".join(f"• **{n}** ({len(v)} songs)" for n, v in g.items()) or "No saved playlists yet. Use /playlist save."
+    await inter.response.send_message(text, ephemeral=True)
+
+
+@pl_group.command(name="delete", description="Delete a saved playlist")
+@app_commands.describe(name="Name of the playlist")
+@app_commands.autocomplete(name=pl_names)
+@dj_only()
+async def pl_delete_cmd(inter: discord.Interaction, name: str):
+    d = pl_load()
+    if name not in d.get(str(inter.guild_id), {}):
+        return await inter.response.send_message("No playlist with that name.", ephemeral=True, delete_after=10)
+    del d[str(inter.guild_id)][name]
+    pl_save(d)
+    await inter.response.send_message(f"🗑 Deleted **{name}**.", delete_after=8)
+
+
+tree.add_command(pl_group)
 
 
 @tree.error
@@ -816,13 +1506,13 @@ async def on_message(m: discord.Message):
         return
     dm_seen[m.author.id] = now
     if OWNER_ID and m.author.id == OWNER_ID:
-        e = discord.Embed(title=f"Hey {OWNER_NAME} 👋", color=ORANGE,
+        e = discord.Embed(title="Hey Mohammad 👋", color=ORANGE,
                           description="I only take commands inside your servers.\nJoin a voice channel and use `/play`, `/search` or `/autoplay`.")
     else:
-        e = discord.Embed(title=f"Sorry, I only talk to {OWNER_NAME} 🎧", color=ORANGE,
+        e = discord.Embed(title="Sorry, I only talk to Mohammad Issa 🎧", color=ORANGE,
                           description="I'm **Issa Wave**, a private music bot. I can't chat or take commands in DMs.\n\n"
-                                      f"If you want info, contact **{OWNER_NAME}** directly.")
-    e.set_footer(text="Private bot")
+                                      "If you want info, contact **Mohammad Issa** directly.")
+    e.set_footer(text="Issa Wave · private bot")
     try:
         await m.channel.send(embed=e)
     except Exception:

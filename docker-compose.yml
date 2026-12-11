@@ -12,3 +12,5 @@ services:
     pids_limit: 256
     tmpfs:
       - /tmp:size=1g,mode=1777
+    volumes:
+      - ./state:/state
